@@ -104,7 +104,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "devices, and oitvoip_get_cdr2 to pull call detail records for a "
             "domain within a date range. Typical flow: oitvoip_get_domains to "
             "find a domain, then oitvoip_get_subscribers/oitvoip_get_devices/"
-            "oitvoip_get_cdr2 scoped to that domain. All 5 tools are read-only "
+            "oitvoip_get_cdr2 scoped to that domain. All 6 tools are read-only "
             "queries; there are no write/delete tools in this service. "
             "oitvoip_get_resellers and oitvoip_get_domains require "
             "reseller/domain-admin-scoped credentials — a subscriber-level "

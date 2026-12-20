@@ -145,6 +145,7 @@ HTTP-level error from this server — see Known Gaps.
 | Tool | Description | Parameters |
 |---|---|---|
 | `oitvoip_get_domains` | List all provisioned domains (tenants) under the reseller account | None |
+| `oitvoip_get_domain_summary` | Verify a customer description using the [Domain Read](https://api.ucaasnetwork.com/ns-api/apidoc/) POST after list visibility (checked 2026-12-21, simulated only) | `domain` (required) |
 | `oitvoip_get_resellers` | Get reseller-level details for a given domain | `domain` (required) |
 | `oitvoip_get_devices` | List the registered SIP devices/endpoints under a given domain | `domain` (required) |
 | `oitvoip_get_subscribers` | List the users/extensions under a given domain | `domain` (required) |
@@ -154,7 +155,7 @@ Responses are the vendor's JSON (array or object depending on the method),
 serialized compactly (no indentation, `ensure_ascii=False`). If a response
 would exceed ~20,000 characters, the largest list field is truncated and
 the result includes `truncated: true` plus the original count, rather than
-returning an unbounded blob. All 5 tools are read-only (`readOnlyHint`) —
+returning an unbounded blob. All 6 tools are read-only (`readOnlyHint`) —
 there are no write/delete tools in this service.
 
 On error, tools return a structured JSON error envelope instead of raising:

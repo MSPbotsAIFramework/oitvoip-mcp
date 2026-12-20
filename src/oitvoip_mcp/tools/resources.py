@@ -139,3 +139,55 @@ def register(mcp: FastMCP, client_factory: Callable[[], OitvoipClient | None]) -
             return dump_json_capped(result)
         except OitvoipError as e:
             return e.to_envelope()
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=True
+        ),
+        meta={"category": "domains", "tags": ["customer", "summary"]},
+    )
+    async def oitvoip_get_domain_summary(
+        domain: Annotated[
+            str,
+            Field(
+                pattern=r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$",
+                description="Exact customer domain from oitvoip_get_domains.",
+            ),
+        ],
+    ) -> str:
+        """Verify a customer label against the caller's existing domain list. Requires reseller access."""
+        client = client_factory()
+        if client is None:
+            return NO_TOKEN
+        missing = OitvoipError(404, "Customer unavailable.").to_envelope()
+        try:
+            visible = await client.call(
+                "GET", "domain", "read", query={"format": "json"}
+            )
+            if not isinstance(visible, list):
+                return missing
+            matches = [
+                r for r in visible if isinstance(r, dict) and r.get("domain") == domain
+            ]
+            if len(matches) != 1 or not isinstance(matches[0].get("description"), str):
+                return missing
+            data = await client.call(
+                "POST",
+                "domain",
+                "read",
+                query={"format": "json"},
+                body={"domain": domain},
+            )
+            if isinstance(data, list) and len(data) == 1:
+                data = data[0]
+            if (
+                not isinstance(data, dict)
+                or data.get("domain") != domain
+                or data.get("description") != matches[0]["description"]
+            ):
+                return missing
+            return dump_json_capped(
+                {"domain": domain, "description": data["description"]}
+            )
+        except OitvoipError as exc:
+            return OitvoipError(exc.status_code, "Customer unavailable.").to_envelope()

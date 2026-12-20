@@ -13,6 +13,7 @@ from oitvoip_mcp.server import create_mcp_server
 
 EXPECTED_TOOLS = {
     "oitvoip_get_domains": set(),
+    "oitvoip_get_domain_summary": {"domain"},
     "oitvoip_get_resellers": {"domain"},
     "oitvoip_get_devices": {"domain"},
     "oitvoip_get_subscribers": {"domain"},
@@ -67,3 +68,45 @@ def test_error_envelope_mapping(status_code, expected_code, expected_retryable):
     assert envelope["error"]["code"] == expected_code
     assert envelope["error"]["retryable"] is expected_retryable
     assert envelope["error"]["message"] == "boom"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["ok", "wrapped", "missing", "renamed", "different", "denied"]
+)
+async def test_customer_description(mode):
+    import json
+    from unittest.mock import AsyncMock
+
+    from mcp.server.fastmcp import FastMCP
+
+    from oitvoip_mcp.tools.resources import register
+
+    mcp = FastMCP("test")
+    client = AsyncMock()
+    register(mcp, lambda: client)
+    domain = "fixture.invalid"
+    row = {"domain": domain, "description": "Example", "extra": "omit"}
+    detail = {**row}
+    if mode == "renamed":
+        detail["description"] = "Other"
+    if mode == "different":
+        detail["domain"] = "other.invalid"
+    page = (
+        OitvoipError(401, "omit")
+        if mode == "denied"
+        else []
+        if mode == "missing"
+        else [row]
+    )
+    client.call.side_effect = [page, [detail] if mode == "wrapped" else detail]
+    content, _ = await mcp.call_tool("oitvoip_get_domain_summary", {"domain": domain})
+    result = json.loads(content[0].text)
+    if mode in {"ok", "wrapped"}:
+        assert result == {"domain": domain, "description": "Example"}
+        client.call.assert_awaited_with(
+            "POST", "domain", "read", query={"format": "json"}, body={"domain": domain}
+        )
+    else:
+        assert "error" in result and "omit" not in str(result)
+    assert client.call.await_count == (1 if mode in {"missing", "denied"} else 2)
