@@ -13,6 +13,7 @@ from oitvoip_mcp.server import create_mcp_server
 
 EXPECTED_TOOLS = {
     "oitvoip_get_domains": set(),
+    "oitvoip_count_domains": set(),
     "oitvoip_get_domain_summary": {"domain"},
     "oitvoip_get_resellers": {"domain"},
     "oitvoip_get_devices": {"domain"},

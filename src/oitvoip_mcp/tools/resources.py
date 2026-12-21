@@ -1,3 +1,5 @@
+import json
+import re
 from collections.abc import Callable
 from typing import Annotated
 
@@ -5,7 +7,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from .._json import dump_json_capped
+from .._json import dump_json_capped, error_envelope
 from ..api_client import OitvoipClient, OitvoipError
 from ._common import NO_TOKEN
 
@@ -13,16 +15,82 @@ from ._common import NO_TOKEN
 def register(mcp: FastMCP, client_factory: Callable[[], OitvoipClient | None]) -> None:
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    async def oitvoip_get_domains() -> str:
-        """List all domains (tenants) provisioned under this reseller account."""
+    async def oitvoip_get_domains(
+        prefix: Annotated[
+            str, Field(strict=True, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$")
+        ]
+        | None = None,
+        offset: Annotated[int, Field(strict=True, ge=0, le=1000000)] | None = None,
+        limit: Annotated[int, Field(strict=True, ge=1, le=100)] | None = None,
+    ) -> str:
+        """List all domains (tenants) provisioned under this reseller account.
+
+        Optional prefix and pagination apply only to rows in the original capped response.
+        """
         client = client_factory()
         if client is None:
             return NO_TOKEN
         try:
-            result = await client.call("GET", "domain", "read", query={"format": "json"})
-            return dump_json_capped(result)
+            result = await client.call(
+                "GET", "domain", "read", query={"format": "json"}
+            )
+            original = dump_json_capped(result)
+            if prefix is None and offset is None and limit is None:
+                return original
+            if not isinstance(result, list):
+                return error_envelope(
+                    "upstream_error", "Domain list unavailable.", False
+                )
+            page = json.loads(original)
+            rows = page if isinstance(page, list) else page["items"]
+            if prefix is not None:
+                rows = [
+                    r
+                    for r in rows
+                    if isinstance(r, dict)
+                    and isinstance(r.get("domain"), str)
+                    and r["domain"].casefold().startswith(prefix.casefold())
+                ]
+            start = offset or 0
+            return dump_json_capped(rows[start : start + limit if limit else None])
         except OitvoipError as e:
             return e.to_envelope()
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True, destructiveHint=False, idempotentHint=True
+        ),
+        meta={"category": "domains", "tags": ["customer", "domains", "count"]},
+    )
+    async def oitvoip_count_domains() -> str:
+        """Check the reseller's domain total against the complete visible domain list."""
+        client = client_factory()
+        if client is None:
+            return NO_TOKEN
+        failed = error_envelope("upstream_error", "Domain total unavailable.", False)
+        params = {"format": "json"}
+        try:
+            data = await client.call("GET", "domain", "read", query=params)
+            if not isinstance(data, list) or not isinstance(
+                json.loads(dump_json_capped(data)), list
+            ):
+                return failed
+            seen = set()
+            for row in data:
+                if not isinstance(row, dict) or not isinstance(row.get("domain"), str):
+                    return failed
+                key = row["domain"].lower()
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", key) or key in seen:
+                    return failed
+                seen.add(key)
+            obj = await client.call("POST", "domain", "count", query=params)
+            if isinstance(obj, list) and len(obj) == 1:
+                obj = obj[0]
+            if not isinstance(obj, dict) or obj.get("total") != str(len(seen)):
+                return failed
+            return dump_json_capped({"total": len(seen)})
+        except (OitvoipError, TypeError, ValueError):
+            return failed
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def oitvoip_get_resellers(
