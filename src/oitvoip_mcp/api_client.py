@@ -1,4 +1,5 @@
 import asyncio
+import json
 from typing import Any
 
 import httpx
@@ -197,3 +198,41 @@ class OitvoipClient:
         if warning:
             msg = f"{msg} (warning: {warning})"
         return f"{context}: {msg}" if context else msg
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): NetSapiens API v2 under /ns-api/v2.
+
+    Logs in like OitvoipClient.call (fresh OAuth2 password grant, token never stored). Only GET is retried
+    (429/5xx/network); every other method is sent exactly once so a change can never run twice.
+    """
+
+    def __init__(self, client: OitvoipClient) -> None:
+        self._c = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, form_body=None, multipart_body=None,
+                      content=None, content_type=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise OitvoipError(400, "Invalid path")
+        token = await self._c._login()  # noqa: SLF001 - same package
+        http = _get_http_client()
+        hdrs = {**(headers or {}), "Authorization": f"Bearer {token}", "Accept": "application/json"}
+        url = f"https://{self._c._site}/ns-api/v2{path}"  # noqa: SLF001
+        query = self._c._clean(params)  # noqa: SLF001
+        if method == "GET" and json_body is None:
+            return await self._c._request(http, "GET", url, headers=hdrs, params=query, context=f"v2 {path}")  # noqa: SLF001
+        try:
+            if multipart_body is not None:  # text-only multipart: every field is a plain form part
+                files = {k: (None, v if isinstance(v, str) else json.dumps(v)) for k, v in multipart_body.items() if v is not None}
+                resp = await http.request(method, url, headers=hdrs, params=query, files=files)
+            elif form_body is not None:
+                resp = await http.request(method, url, headers=hdrs, params=query, data=self._c._clean(form_body))  # noqa: SLF001
+            elif content is not None:
+                resp = await http.request(method, url, headers={**hdrs, "Content-Type": content_type or "text/plain"}, params=query, content=content)
+            else:
+                resp = await http.request(method, url, headers=hdrs, params=query, json=json_body)
+        except httpx.RequestError as exc:
+            raise OitvoipError(0, f"{type(exc).__name__} (v2 {path})") from exc
+        if resp.status_code >= 400:
+            raise OitvoipError(resp.status_code, self._c._error_message(resp, f"v2 {path}"))  # noqa: SLF001
+        return self._c._parse_body(resp)  # noqa: SLF001
