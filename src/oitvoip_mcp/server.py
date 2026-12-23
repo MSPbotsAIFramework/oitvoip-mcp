@@ -123,11 +123,12 @@ def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
 
     from .api_client import GeneratedClient
     from .tools import generated
+    from .tools.generated_review import guard, shape
 
     def generated_client():
         client = client_factory()
         return None if client is None else GeneratedClient(client)
 
-    generated.register(mcp, generated_client, check_grant=check_grant)
+    generated.register(mcp, generated_client, check_grant=check_grant, shape=shape, guard=guard)
 
     return mcp

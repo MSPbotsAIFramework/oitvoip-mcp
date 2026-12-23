@@ -26,7 +26,7 @@ _http_client: httpx.AsyncClient | None = None
 def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(timeout=_TIMEOUT)
+        _http_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
     return _http_client
 
 
@@ -232,7 +232,28 @@ class GeneratedClient:
             else:
                 resp = await http.request(method, url, headers=hdrs, params=query, json=json_body)
         except httpx.RequestError as exc:
-            raise OitvoipError(0, f"{type(exc).__name__} (v2 {path})") from exc
-        if resp.status_code >= 400:
-            raise OitvoipError(resp.status_code, self._c._error_message(resp, f"v2 {path}"))  # noqa: SLF001
+            err = OitvoipError(0, f"{type(exc).__name__} (v2 {path}). The change may have executed; check first.")
+            err.refused = False
+            raise err from exc
+        st = resp.status_code
+        if 300 <= st < 400:  # never followed: the change may already have run
+            err = OitvoipError(st, f"The vendor answered with a redirect (not followed). The change may have executed; check first (v2 {path}).")
+            err.refused = False
+            raise err
+        if st == 429:
+            err = OitvoipError(st, f"Not executed: the vendor is rate limiting. Retry later (v2 {path}).")
+            err.refused, err.retryable = True, True
+            raise err
+        if st >= 500 or st == 408:
+            err = OitvoipError(st, f"The vendor failed after receiving the request. The change may have executed; check first (v2 {path}).")
+            err.refused = False
+            raise err
+        if st >= 400:  # the vendor's own reason is passed on
+            err = OitvoipError(st, self._c._error_message(resp, f"v2 {path}"))  # noqa: SLF001
+            err.refused = True
+            raise err
+        if st == 200 and not resp.content and method in ("POST", "PUT", "PATCH", "DELETE"):  # a create that answers 200 with nothing: unknown outcome
+            err = OitvoipError(st, f"The vendor answered 200 without any content. The change may have executed; check first (v2 {path}).")
+            err.refused, err.retryable = False, False
+            raise err
         return self._c._parse_body(resp)  # noqa: SLF001

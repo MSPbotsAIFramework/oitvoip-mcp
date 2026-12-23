@@ -13425,3 +13425,7 @@ OPS = [{'name': 'oitvoip_version',
               'desc': ''}],
   'body': None,
   'oid': ''}]
+
+from .generated_review import DROP_PATTERN, UNTESTED, apply as _apply_review  # noqa: E402
+
+_apply_review(OPS)
