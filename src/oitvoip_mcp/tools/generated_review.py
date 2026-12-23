@@ -1,9 +1,11 @@
 """Review decisions applied on top of the generated operation table (see generated_ops.py).
 
-Only plain reads are registered. A GET that returns secrets, free-form content, personal address-book data,
-infrastructure routing or event-delivery settings, or that does work (text to speech, free-form queries), is
-restricted_read and stays unregistered. Withheld keys are removed from every response at every depth, and the
-parameters that could sort, select or filter on arbitrary data are not offered.
+All four classes are served (SERVED in generated.py), each tool only for requests that ask for it (explicit.py).
+A GET that returns secrets, free-form content, personal address-book data, infrastructure routing or event-delivery
+settings, or that does work (text to speech, free-form queries), is restricted_read. Withheld keys are removed from
+every response at every depth, and the parameters that could sort, select or filter on arbitrary data are not offered
+on reads and restricted reads. Tools in SECRET (generated_notes.py) return a password / secret in plain text: their
+description says so first, and only they skip the withholding rules (see shape).
 """
 import re
 
@@ -36,7 +38,10 @@ _WITHHELD = (
     # secrets
     r"pass(word|wd|phrase|code)", r"pass", r"pwd", r"(?<!s)pin$", r"pin", r"otp", r"secret", r"token", r"api[_\s-]?key", r"credential", r"certificate",
     r"signature", r"bearer", r"oauth", r"auth", r"authoriz", r"auth[_\s-]?(code|key|user)", r"(private|public|encryption|licen[cs]e)[_\s-]?key",
-    r"connection[_\s-]?string",
+    r"connection[_\s-]?string", r"jwt", r"psk", r"mfa", r"userpass",
+    r"(^|[_\s-])keys?($|[_\s-])", r"(api|auth|authentication|access|host|private|public|secret|sip|licen[cs]e|encryption|ssh|signing|session|app|client|master)[_\s-]?keys?($|[_\s-])", r"authentication[_\s-]?key",
+    r"(^|[_\s-])cert$", r"^cert($|[_\s-])",
+    r"(access|auth|host|moderator|participant|pass|verification|security|pin|otp|activation|invite|join)[_\s-]?code$", r"^code$",
     # money (cost_centre, currency, exchange and tax rates stay)
     r"cost(?![_\s-]?cent)", r"price", r"margin", r"profit", r"revenue", r"budget", r"charge", r"billing", r"(^|[_\s-])fees?($|[_\s-])", r"fees?$",
     r"rate[_\s-]?(plan|table|card)", r"(?<!tax[_\s-])(?<!exchange[_\s-])(?<!tax)(?<!exchange)(^|[_\s-])rates?($|[_\s-])",
@@ -64,13 +69,28 @@ def _local(py, desc, maximum=None):
             "desc": desc, "local": True}
 
 
+def _notes():
+    try:
+        from . import generated_notes as n
+    except ImportError:
+        return frozenset(), {}
+    return frozenset(getattr(n, "SECRET", ())), dict(getattr(n, "CLS_FIX", {}))
+
+
 def apply(ops):
+    secret, cls_fix = _notes()
     for op in ops:
         if op["name"] in DEMOTE and op["cls"] == "read":
             op["cls"] = "restricted_read"
-        if op["cls"] != "read":
+        if op["name"] in cls_fix:
+            op["cls"] = cls_fix[op["name"]]
+        is_secret = op["name"] in secret
+        if is_secret:
+            op["cls"] = "restricted_read" if op["method"] == "GET" else "high_risk"
+        if op["cls"] not in ("read", "restricted_read"):
             continue
-        op["params"] = [p for p in op["params"] if p["py"].lower() not in DROP_PARAMS]
+        if not is_secret:  # a secret tool shows everything, so its sort / query parameters leak nothing more
+            op["params"] = [p for p in op["params"] if p["py"].lower() not in DROP_PARAMS]
         for p in op["params"]:
             if p["py"] == "limit" and not p.get("local"):
                 p["desc"] = ((p.get("desc") or "") + " (1-50; larger values are refused)").strip()
@@ -108,7 +128,7 @@ def _nested_cut(o):
 _NOPAGE = "Some nested lists were cut to 50 items and cannot be paged; narrow the request."
 
 
-def _shape_dict(op, kw, data, g):
+def _shape_dict(op, kw, data, g, sl):
     """A dict reply that holds a long list is paged on that list; any other oversized dict says to narrow the request."""
     import json
 
@@ -122,8 +142,8 @@ def _shape_dict(op, kw, data, g):
         rows = lists[key][skip:]
         n = min(min(max(int(kw.get("limit") or g.MAX_ITEMS), 1), g.MAX_ITEMS) if local_limit else g.MAX_ITEMS, len(rows))
         while True:
-            out = {k: g.slim(v) for k, v in data.items() if k != key}
-            out[key] = g.slim(rows[:n])
+            out = {k: sl(v) for k, v in data.items() if k != key}
+            out[key] = sl(rows[:n])
             text = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
             if len(text) <= g.MAX_CHARS or n <= 1:
                 break
@@ -134,7 +154,7 @@ def _shape_dict(op, kw, data, g):
                            else f"{len(rows) - n} more rows of '{key}' were not returned; this tool cannot page, narrow the request.")
             return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         return text if skip else None
-    slimmed = g.slim(data)
+    slimmed = sl(data)
     text = json.dumps(slimmed, ensure_ascii=False, separators=(",", ":"))
     if _nested_cut(slimmed) and len(text) <= g.MAX_CHARS:
         return json.dumps({"truncated": True, "next": _NOPAGE, "data": slimmed}, ensure_ascii=False, separators=(",", ":"))
@@ -145,13 +165,17 @@ def _shape_dict(op, kw, data, g):
 
 
 def shape(op, kw, data):
-    """Page a list reply and say how to get the next page; None leaves the reply to the default renderer."""
-    import json
-
+    """Page a list reply and say how to get the next page; None leaves the rendering to generated.render."""
     from . import generated as g
 
+    return _shape(op, kw, data, g, lambda v: g.slim(v, cap=op["name"] not in g.SECRET_TOOLS, strict=op["name"] not in g.SECRET_TOOLS))
+
+
+def _shape(op, kw, data, g, sl):
+    import json
+
     if isinstance(data, dict):
-        return _shape_dict(op, kw, data, g)
+        return _shape_dict(op, kw, data, g, sl)
     if not isinstance(data, list):
         return None
     have = {p["py"]: p for p in op["params"]}
@@ -162,7 +186,7 @@ def shape(op, kw, data):
     rows = data[skip:]
     n = min(size, len(rows))
     while True:
-        out = {"items": g.slim(rows[:n]), "count": n}
+        out = {"items": sl(rows[:n]), "count": n}
         text = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
         if len(text) <= g.MAX_CHARS or n <= 1:
             break

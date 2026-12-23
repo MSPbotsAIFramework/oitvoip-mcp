@@ -14,6 +14,7 @@ from oitvoip_mcp import __main__ as entry
 from oitvoip_mcp.config import Settings
 from oitvoip_mcp.server import create_mcp_server
 from oitvoip_mcp.tools import explicit
+from oitvoip_mcp.tools.generated import EXCLUDED, SERVED
 from oitvoip_mcp.tools.generated_ops import OPS
 
 OPEN = {explicit.HEADER: "1"}
@@ -83,8 +84,8 @@ def tools(result):
     return {t["name"]: t for t in result["tools"]}
 
 
-def _served(cls):
-    return [op["name"] for op in OPS if op["cls"] == cls]
+def _served(cls=None):
+    return [op["name"] for op in OPS if (cls is None or op["cls"] == cls) and op["name"] not in EXCLUDED]
 
 
 def _args(op):
@@ -101,7 +102,8 @@ def test_listed_only_with_the_header(rpc, before):
     opened = tools(rpc("tools/list", headers=OPEN))
     assert plain == before  # without the header: exactly the tools there were before
     new = set(opened) - set(plain)
-    assert new == set(_served("read")) and new
+    assert new == set(_served()) and new
+    assert {o["cls"] for o in OPS} == set(SERVED) == {"read", "restricted_read", "write", "high_risk"}
     assert all(opened[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: opened[n] for n in plain} == plain
     assert set(tools(rpc("tools/list"))) == set(plain)
@@ -122,13 +124,17 @@ def test_a_new_tool_runs_with_the_header(rpc):
 
 
 @pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_restricted_reads(rpc, cls):
+def test_every_class_needs_the_header_only(rpc, cls):
     names = _served(cls)
     assert names
-    assert not set(names) & set(tools(rpc("tools/list", headers=OPEN)))
-    for name in names:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
+    assert not set(names) & set(tools(rpc("tools/list")))
+    assert set(names) <= set(tools(rpc("tools/list", headers=OPEN)))
+    op = next(o for o in OPS if o["name"] in names)
+    refused = rpc("tools/call", {"name": op["name"], "arguments": _args(op)})
+    assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
     assert not rpc.sent
+    ok = rpc("tools/call", {"name": op["name"], "arguments": _args(op)}, OPEN)
+    assert not ok.get("isError"), ok
 
 
 def test_production_entry_passes_the_gate(monkeypatch):

@@ -12,14 +12,14 @@ from oitvoip_mcp.tools.generated_review import DEMOTE, DROP_PARAMS, shape
 
 from test_generated import FACTORY, FastMCP, _app, _args, _text, respx
 
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.EXCLUDED}
 READS = [o for o in OPS if o["cls"] == "read"]
 OLD = {"oitvoip_get_domains", "oitvoip_count_domains", "oitvoip_get_resellers", "oitvoip_get_devices",
        "oitvoip_get_subscribers", "oitvoip_get_cdr2", "oitvoip_get_domain_summary"}
 
 
 def test_registered_reads_are_only_plain_reads():
-    assert len(READS) == 142 - len(DEMOTE & {o["name"] for o in OPS})
+    assert READS
     for name in DEMOTE:
         assert BY[name]["cls"] == "restricted_read", name
     assert not OLD & set(BY)
@@ -40,7 +40,7 @@ def test_every_read_is_marked_untested():
     G.register(app, FACTORY, check_grant=lambda n: True)
     import asyncio
     tools = asyncio.run(app.list_tools()) if not hasattr(app, "_tool_manager") else app._tool_manager.list_tools()
-    assert len(tools) == len(READS)
+    assert {t.name for t in tools} == set(BY)
     for t in tools:
         assert "[not yet tested with a live account]" in t.description
         assert t.meta["requiresExplicitGrant"] is True
@@ -145,7 +145,7 @@ async def test_write_429_is_not_executed_and_retryable():
     with respx.mock(assert_all_called=False) as mock:
         mock.route(method=op["method"], path=None).mock(return_value=httpx.Response(429, json={"m": "slow"}))
         data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
-    assert data["error"]["retryable"] is True and "Not executed" in data["error"]["message"]
+    assert data["error"]["retryable"] is True and "Not carried out" in data["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -156,7 +156,7 @@ async def test_write_with_unclear_result_says_check_first(status):
     with respx.mock(assert_all_called=False) as mock:
         mock.route(method=op["method"], path=None).mock(return_value=httpx.Response(status, headers={"Location": "/z"}))
         data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
-    assert data["error"]["retryable"] is False and "Verify" in data["error"]["message"]
+    assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -193,17 +193,16 @@ def test_refusal_is_the_same_as_for_a_tool_that_does_not_exist(rpc):
     assert not rpc.sent
 
 
-def test_header_list_is_the_reads_only_and_under_1mb(rpc):
+def test_header_list_has_every_class_and_is_under_1mb(rpc):
     listed = rpc("tools/list", headers=OPEN)
     assert len(json.dumps(listed)) < 1_000_000
     new = {t["name"] for t in listed["tools"]} - OLD
-    assert new == {o["name"] for o in READS} - OLD
+    assert new == set(BY) - OLD
+    assert {BY[n]["cls"] for n in new} == {"read", "restricted_read", "write", "high_risk"}
     for t in listed["tools"]:
         if t["name"] in new:
             assert "[not yet tested with a live account]" in t["description"]
             assert t["_meta"]["requiresExplicitGrant"] is True
-    for name in DEMOTE:
-        assert rpc("tools/call", {"name": name, "arguments": {}}, OPEN)["isError"]
 
 
 def test_phone_is_withheld_but_cost_centre_and_tax_rates_stay():
@@ -339,3 +338,209 @@ async def test_empty_200_write_is_unknown_outcome(method):
                 assert exc is not None and exc.refused is False and exc.retryable is False and "check first" in str(exc)
             else:
                 assert exc is None
+
+
+# --- all classes served, write-once, secret tools ---
+from oitvoip_mcp.tools import generated_notes as N  # noqa: E402
+from oitvoip_mcp.tools.generated import SECRET_NOTE  # noqa: E402
+
+SECRET_OPS = [BY[n] for n in sorted(N.SECRET)]
+
+
+def test_served_is_all_and_no_confirm_param():
+    assert G.SERVED == ("read", "restricted_read", "write", "high_risk")
+    import inspect
+
+    for op in OPS:
+        assert "confirm" not in {p["py"] for p in op["params"]}
+    app = _app()
+    for name in [o["name"] for o in OPS if o["cls"] in ("write", "high_risk")][:20]:
+        assert "confirm" not in inspect.signature(app._tool_manager.get_tool(name).fn).parameters
+
+
+def test_every_change_has_an_effect_and_deletes_say_if_undoable():
+    for op in OPS:
+        if op["cls"] in ("write", "high_risk") and op["name"] not in G.EXCLUDED:
+            assert G.EFFECTS.get(op["name"]), op["name"]
+    assert "oitvoip_delete" in G.EXCLUDED
+
+
+@pytest.mark.asyncio
+async def test_write_500_is_sent_once_and_may_have_executed():
+    op = next(o for o in OPS if o["cls"] == "write" and o["name"] not in N.SECRET)
+    app = _app()
+    with respx.mock(assert_all_called=False) as mock:
+        r = mock.route(method=op["method"], path=None).mock(return_value=httpx.Response(500, text="boom"))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        n = r.call_count
+    assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
+    assert n == 1
+
+
+@pytest.mark.asyncio
+async def test_write_429_is_sent_once_and_retryable():
+    op = next(o for o in OPS if o["cls"] == "high_risk")
+    app = _app()
+    with respx.mock(assert_all_called=False) as mock:
+        r = mock.route(method=op["method"], path=None).mock(return_value=httpx.Response(429))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        n = r.call_count
+    assert data["error"]["retryable"] is True and n == 1
+
+
+@pytest.mark.asyncio
+async def test_write_200_not_json_is_unknown_outcome():
+    op = next(o for o in OPS if o["cls"] == "write" and o["name"] not in N.SECRET)
+    app = _app()
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(method=op["method"], path=None).mock(return_value=httpx.Response(200, text="<html>ok</html>"))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert data["error"]["retryable"] is False and "not JSON" in data["error"]["message"]
+
+
+def test_secret_tools_are_restricted_or_high_risk_and_say_so_first():
+    assert len(SECRET_OPS) > 50
+    app = _app()
+    for op in SECRET_OPS:
+        assert op["cls"] == ("restricted_read" if op["method"] == "GET" else "high_risk"), op["name"]
+        desc = app._tool_manager.get_tool(op["name"]).description
+        assert desc.startswith("Returns a password / secret in plain text.") and desc.count(SECRET_NOTE) == 1
+    assert {"oitvoip_get_jwt", "oitvoip_read_apikeys", "oitvoip_get_user", "oitvoip_create_device"} <= N.SECRET
+
+
+@pytest.mark.asyncio
+async def test_secret_is_only_in_its_own_tool_and_not_in_errors():
+    body = {"id": 1, "voicemail_pin": "4321", "password": "hunter2", "api_key": "k-123", "name": "x"}
+    sec = BY["oitvoip_get_user"]
+    plain = next(o for o in OPS if o["cls"] in ("read", "restricted_read") and o["name"] not in N.SECRET and o["method"] == "GET"
+                 and not o["path"].count("{") and o["name"] not in DEMOTE)
+    app = _paged_app()
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(method="GET", path=None).mock(return_value=httpx.Response(200, json=body))
+        own = _text(await app.call_tool(sec["name"], _args(sec)))
+        other = _text(await app.call_tool(plain["name"], _args(plain)))
+        for k in ("4321", "hunter2", "k-123"):
+            assert k in own and k not in other
+        mock.routes.clear()
+        mock.route(method="PUT", path=None).mock(return_value=httpx.Response(400, text="bad value hunter2-pass"))
+        up = BY["oitvoip_update_user"]
+        err = _text(await app.call_tool(up["name"], {**_args(up), "body": {"password": "hunter2-pass"}}))
+    assert "hunter2-pass" not in err and "redacted" in err
+
+
+def test_restricted_reads_get_local_paging_and_secret_tools_keep_their_query_params():
+    rr = next(o for o in OPS if o["cls"] == "restricted_read" and o["name"] not in N.SECRET and o["path"].endswith("s"))
+    assert {"limit", "offset"} <= {p["py"] for p in rr["params"]} or any(p["py"] == "start" for p in rr["params"])
+    for op in OPS:
+        if op["cls"] in ("read", "restricted_read") and op["name"] not in N.SECRET:
+            assert not {p["py"].lower() for p in op["params"]} & DROP_PARAMS, op["name"]
+
+
+# --- vendor-reply and path redaction, key coverage ---
+_SAMPLE = ["authentication-key", "key", "code", "accesscode", "access-code", "host_key", "jwt", "moderator-code",
+           "participant_code", "host_code", "mfa", "psk", "cert", "userpass"]
+
+
+def test_sample_secret_keys_stripped_from_normal_tool_but_shown_by_secret_tool():
+    body = {"domain": "d", "user": "u", "id": 7, **{k: "SECRETVAL" for k in _SAMPLE}}
+    out = json.loads(G.render(body))
+    assert out == {"domain": "d", "user": "u", "id": 7}
+    op = BY["oitvoip_get_user"]
+    assert op["name"] in __import__("oitvoip_mcp.tools.generated_notes", fromlist=["SECRET"]).SECRET
+    shown = json.loads(shape(op, {}, body) or G.render(body, strict=False, cap=False))
+    assert all(shown[k] == "SECRETVAL" for k in _SAMPLE)
+
+
+@pytest.mark.parametrize("key", ["area-code", "country-code", "status-code", "error-code", "http_code", "keyboard", "domain", "user", "id",
+                                 "hotkey", "monkey", "turkey", "dial-code", "dial_code", "dialcode", "zip_code", "postal-code"])
+def test_code_like_but_harmless_keys_stay(key):
+    assert json.loads(G.render({key: "v"})) == {key: "v"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 422, 500])
+async def test_vendor_error_body_secrets_are_masked_and_truncated(status):
+    body = json.dumps({"message": "bad", "password": "hunter2", "apiKey": "abc123", "pin": 4321, "status_code": 400}) + " x" * 500
+    exc, _ = await _write(status, text=body)
+    msg = str(exc)
+    assert "hunter2" not in msg and "abc123" not in msg and "4321" not in msg and len(msg) < 600
+    if status < 500:
+        assert "bad" in msg and "status_code" in msg
+
+
+@pytest.mark.asyncio
+async def test_read_error_body_secrets_are_masked():
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(method="POST", path="/ns-api/oauth2/token/").mock(return_value=httpx.Response(200, json={"access_token": "t"}))
+        mock.route(method="GET", path="/ns-api/v2/x").mock(return_value=httpx.Response(403, json={"token": "tok-999", "reason": "no"}))
+        with pytest.raises(OitvoipError) as e:
+            await _client().request("GET", "/x")
+    assert "tok-999" not in str(e.value) and "no" in str(e.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,secret", [("/jwt/JTI-SECRET-1", "JTI-SECRET-1"), ("/apikeys/KEYID-77", "KEYID-77"),
+                                         ("/domains/d/users/u/email/verify/TOK-ABC", "TOK-ABC")])
+async def test_secret_path_values_are_not_echoed(path, secret):
+    for st in (400, 500, 429, 302):
+        with respx.mock(assert_all_called=False) as mock:
+            mock.route(method="POST", path="/ns-api/oauth2/token/").mock(return_value=httpx.Response(200, json={"access_token": "t"}))
+            mock.route(method="DELETE").mock(return_value=httpx.Response(st, text=f"no such {secret}"))
+            with pytest.raises(OitvoipError) as e:
+                await _client().request("DELETE", path)
+        assert secret not in str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_request_echo_redacted_longest_first_and_short_values():
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(method="POST", path="/ns-api/oauth2/token/").mock(return_value=httpx.Response(200, json={"access_token": "t"}))
+        mock.route(method="POST", path="/ns-api/v2/x").mock(return_value=httpx.Response(400, text="bad abc12345 and 12 and abc"))
+        with pytest.raises(OitvoipError) as e:
+            await _client().request("POST", "/x", json_body={"voicemail_pin": "12", "hostcode": "abc", "sip_cred": "abc12345"})
+    assert str(e.value).count("abc") == 0 and "12" not in str(e.value).split("error 400:")[1]
+
+
+@pytest.mark.asyncio
+async def test_post_with_200_null_is_unknown_and_201_202_empty_are_ok():
+    exc, _ = await _write(200, text="null")
+    assert exc is not None and exc.refused is False
+    for st in (201, 202, 204):
+        exc, _ = await _write(st)
+        assert exc is None
+
+
+def test_revoke_my_jwt_effects_say_irreversible():
+    from oitvoip_mcp.tools import generated_notes as n
+    assert "cannot be undone" in n.EFFECTS["oitvoip_revoke_my_jwt"]
+
+
+@pytest.mark.parametrize("key", ["api_key", "apiKey", "ssh-key", "sessionkey", "host_key", "master_key", "client_key", "access_code",
+                                 "accesscode", "invite-code", "joinCode", "pass_code", "verification_code", "otp_code", "security code"])
+def test_key_and_code_names_with_a_secret_qualifier_are_hidden(key):
+    assert json.loads(G.render({"id": 1, key: "v"})) == {"id": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("style", ["raw", "json", "json_ascii", "url", "plus"])
+async def test_request_password_echo_fully_redacted_in_every_encoding(style):
+    import urllib.parse as up
+    pw = 'p"w\\d-\u00e9&x y/z'
+    echo = {"raw": pw, "json": json.dumps(pw, ensure_ascii=False)[1:-1], "json_ascii": json.dumps(pw)[1:-1],
+            "url": up.quote(pw, safe=""), "plus": up.quote_plus(pw)}[style]
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(method="POST", path="/ns-api/oauth2/token/").mock(return_value=httpx.Response(200, json={"access_token": "t"}))
+        mock.route(method="POST", path="/ns-api/v2/x").mock(
+            return_value=httpx.Response(400, text=f'bad password={echo}&tail=1 {{"password":"{echo}"}} again {echo}'))
+        with pytest.raises(OitvoipError) as e:
+            await _client().request("POST", "/x", json_body={"password": pw})
+    msg = str(e.value)
+    for frag in ("w\\d", "x y", "y/z", "x%20y", "x+y", "\u00e9", "\u00e9".encode().decode(), "&x"):
+        assert frag not in msg, (frag, msg)
+    assert "bad" in msg
+
+
+def test_login_credentials_are_redacted_from_login_errors():
+    c = GeneratedClient(OitvoipClient("s.example.test", "cid", "sekret-val", "user", "pa ss&word"))
+    msg = c._redact("invalid client_secret sekret-val or pa ss&word / pa%20ss%26word", [], "/x")
+    assert "sekret-val" not in msg and "pa ss" not in msg and "word" not in msg and "pa%20" not in msg
