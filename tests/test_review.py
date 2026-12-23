@@ -544,3 +544,12 @@ def test_login_credentials_are_redacted_from_login_errors():
     c = GeneratedClient(OitvoipClient("s.example.test", "cid", "sekret-val", "user", "pa ss&word"))
     msg = c._redact("invalid client_secret sekret-val or pa ss&word / pa%20ss%26word", [], "/x")
     assert "sekret-val" not in msg and "pa ss" not in msg and "word" not in msg and "pa%20" not in msg
+
+
+@pytest.mark.parametrize("kw,rows", [({}, 60), ({"offset": 1}, 3)])
+def test_paged_dict_reply_still_drops_withheld_top_level_keys(kw, rows):
+    op = next(o for o in READS if o["path"] == "/domains/{domain}/phonenumbers")
+    data = {"domain": "d1", "email-send-smtp-password": "PWMARK", "phone": "555", "rows": [{"i": i} for i in range(rows)]}
+    text = shape(op, dict(kw), data)
+    assert "PWMARK" not in text and "555" not in text and "smtp-password" not in text
+    assert json.loads(text)["domain"] == "d1"

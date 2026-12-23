@@ -142,7 +142,7 @@ def _shape_dict(op, kw, data, g, sl):
         rows = lists[key][skip:]
         n = min(min(max(int(kw.get("limit") or g.MAX_ITEMS), 1), g.MAX_ITEMS) if local_limit else g.MAX_ITEMS, len(rows))
         while True:
-            out = {k: sl(v) for k, v in data.items() if k != key}
+            out = sl({k: v for k, v in data.items() if k != key})
             out[key] = sl(rows[:n])
             text = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
             if len(text) <= g.MAX_CHARS or n <= 1:
