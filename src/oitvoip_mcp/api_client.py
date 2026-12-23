@@ -1,5 +1,8 @@
 import asyncio
+import json
+import re
 from typing import Any
+from urllib.parse import quote, quote_plus, unquote
 
 import httpx
 
@@ -25,7 +28,7 @@ _http_client: httpx.AsyncClient | None = None
 def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(timeout=_TIMEOUT)
+        _http_client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
     return _http_client
 
 
@@ -197,3 +200,139 @@ class OitvoipClient:
         if warning:
             msg = f"{msg} (warning: {warning})"
         return f"{context}: {msg}" if context else msg
+
+
+_SECRET_WORDS = r"key|code|jwt|psk|mfa|cert|sip|cred|pin|pass|secret|token|auth|pwd|private|jti"
+_SECRET_KEY = re.compile(_SECRET_WORDS, re.IGNORECASE)
+_PLAIN_CODE = re.compile(r"(status|error|http|country|area|zip|postal|response)[_\s-]?code", re.IGNORECASE)
+_PAIR = re.compile(
+    r"""(["']?)([\w.-]*(?:""" + _SECRET_WORDS + r""")[\w.-]*)\1(\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|\[redacted\]|[^\s,;&}\]]+)""",
+    re.IGNORECASE,
+)
+_SECRET_SEGMENT = re.compile(r"(?i)(/(?:apikeys?|verify|jwt|tokens?|passwords?|keys?)/)([^/?#]+)")
+_MAX_ERROR_CHARS = 400
+
+
+def _mask_pair(m: re.Match) -> str:
+    if _PLAIN_CODE.fullmatch(m.group(2)):
+        return m.group(0)
+    q = m.group(1)
+    return f'{q}{m.group(2)}{q}{m.group(3)}"[redacted]"'
+
+
+def _scrub(text: str) -> str:
+    """Mask secret-looking key/value pairs in a vendor reply, collapse whitespace and truncate."""
+    text = _PAIR.sub(_mask_pair, text or "")
+    text = " ".join(text.split())
+    return text if len(text) <= _MAX_ERROR_CHARS else text[:_MAX_ERROR_CHARS] + "... [truncated]"
+
+
+def _safe_path(path: str) -> str:
+    """The request path with values that may be secrets (token, jti, key id) replaced."""
+    return _SECRET_SEGMENT.sub(lambda m: m.group(1) + "{redacted}", path)
+
+
+def _secret_values(o: Any, out: set | None = None) -> set:
+    """Scalar values of secret-looking keys in a request, so an echo of them never reaches an error message."""
+    out = set() if out is None else out
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and _SECRET_KEY.search(str(k)):
+                if str(v) != "":
+                    out.add(str(v))
+            else:
+                _secret_values(v, out)
+    elif isinstance(o, list):
+        for v in o:
+            _secret_values(v, out)
+    return out
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): NetSapiens API v2 under /ns-api/v2.
+
+    Logs in like OitvoipClient.call (fresh OAuth2 password grant, token never stored). Only GET is retried
+    (429/5xx/network); every other method is sent exactly once so a change can never run twice.
+    """
+
+    def __init__(self, client: OitvoipClient) -> None:
+        self._c = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, form_body=None, multipart_body=None,
+                      content=None, content_type=None, headers=None, **_unused: Any) -> Any:
+        try:
+            return await self._send(method, path, params=params, json_body=json_body, form_body=form_body,
+                                    multipart_body=multipart_body, content=content, content_type=content_type, headers=headers)
+        except OitvoipError as exc:  # never echo a secret the caller sent
+            msg = self._redact(exc.message or "", [params, json_body, form_body, multipart_body], path)
+            exc.message = msg
+            exc.args = (f"Oitvoip (NetSapiens) API error {exc.status_code}: {exc.message}",)
+            raise
+
+    def _redact(self, text: str, parts: list, path: str) -> str:
+        """Exact request values first (raw, JSON-escaped, url-encoded; longest first), then the generic pair scrub."""
+        values = _secret_values(parts) | self._path_secrets(path)
+        values |= {v for v in (self._c._client_secret, self._c._password) if v and len(v) >= 3}  # noqa: SLF001
+        forms = set()
+        for v in values:
+            forms |= {v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1], quote(v, safe=""), quote(v), quote_plus(v)}
+        for f in sorted(forms - {""}, key=len, reverse=True):
+            text = text.replace(f, "[redacted]")
+        return _scrub(text)
+
+    @staticmethod
+    def _path_secrets(path: str) -> set:
+        out = set()
+        for m in _SECRET_SEGMENT.finditer(path):
+            out.update({m.group(2), unquote(m.group(2))})
+        out.discard("")
+        return out
+
+    async def _send(self, method: str, path: str, *, params=None, json_body=None, form_body=None, multipart_body=None,
+                    content=None, content_type=None, headers=None) -> Any:
+        if not path.startswith("/"):
+            raise OitvoipError(400, "Invalid path")
+        sp = _safe_path(path)
+        token = await self._c._login()  # noqa: SLF001 - same package
+        http = _get_http_client()
+        hdrs = {**(headers or {}), "Authorization": f"Bearer {token}", "Accept": "application/json"}
+        url = f"https://{self._c._site}/ns-api/v2{path}"  # noqa: SLF001
+        query = self._c._clean(params)  # noqa: SLF001
+        if method == "GET" and json_body is None:
+            return await self._c._request(http, "GET", url, headers=hdrs, params=query, context=f"v2 {sp}")  # noqa: SLF001
+        try:
+            if multipart_body is not None:  # text-only multipart: every field is a plain form part
+                files = {k: (None, v if isinstance(v, str) else json.dumps(v)) for k, v in multipart_body.items() if v is not None}
+                resp = await http.request(method, url, headers=hdrs, params=query, files=files)
+            elif form_body is not None:
+                resp = await http.request(method, url, headers=hdrs, params=query, data=self._c._clean(form_body))  # noqa: SLF001
+            elif content is not None:
+                resp = await http.request(method, url, headers={**hdrs, "Content-Type": content_type or "text/plain"}, params=query, content=content)
+            else:
+                resp = await http.request(method, url, headers=hdrs, params=query, json=json_body)
+        except httpx.RequestError as exc:
+            err = OitvoipError(0, f"{type(exc).__name__} (v2 {sp}). The change may have executed; check first.")
+            err.refused = False
+            raise err from exc
+        st = resp.status_code
+        if 300 <= st < 400:  # never followed: the change may already have run
+            err = OitvoipError(st, f"The vendor answered with a redirect (not followed). The change may have executed; check first (v2 {sp}).")
+            err.refused = False
+            raise err
+        if st == 429:
+            err = OitvoipError(st, f"Not executed: the vendor is rate limiting. Retry later (v2 {sp}).")
+            err.refused, err.retryable = True, True
+            raise err
+        if st >= 500 or st == 408:
+            err = OitvoipError(st, f"The vendor failed after receiving the request. The change may have executed; check first (v2 {sp}).")
+            err.refused = False
+            raise err
+        if st >= 400:  # the vendor's own reason is passed on
+            err = OitvoipError(st, self._c._error_message(resp, f"v2 {sp}"))  # noqa: SLF001
+            err.refused = True
+            raise err
+        if st == 200 and (not resp.content or resp.content.strip() == b"null") and method in ("POST", "PUT", "PATCH", "DELETE"):  # a create that answers 200 with nothing: unknown outcome
+            err = OitvoipError(st, f"The vendor answered 200 without any content (or null). The change may have executed; check first (v2 {sp}).")
+            err.refused, err.retryable = False, False
+            raise err
+        return self._c._parse_body(resp)  # noqa: SLF001

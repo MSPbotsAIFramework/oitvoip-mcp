@@ -85,7 +85,7 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all Oitvoip tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -104,8 +104,9 @@ def create_mcp_server(settings: Settings) -> FastMCP:
             "devices, and oitvoip_get_cdr2 to pull call detail records for a "
             "domain within a date range. Typical flow: oitvoip_get_domains to "
             "find a domain, then oitvoip_get_subscribers/oitvoip_get_devices/"
-            "oitvoip_get_cdr2 scoped to that domain. All 6 tools are read-only "
-            "queries; there are no write/delete tools in this service. "
+            "oitvoip_get_cdr2 scoped to that domain. The six tools above are "
+            "read-only queries. Further generated tools (read, sensitive read, write and delete) exist only when the "
+            "caller opens them explicitly; without that they are neither listed nor callable. "
             "oitvoip_get_resellers and oitvoip_get_domains require "
             "reseller/domain-admin-scoped credentials — a subscriber-level "
             "account will get an unauthorized error from those two."
@@ -120,5 +121,15 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     from .tools import resources
 
     resources.register(mcp, client_factory)
+
+    from .api_client import GeneratedClient
+    from .tools import generated
+    from .tools.generated_review import guard, shape
+
+    def generated_client():
+        client = client_factory()
+        return None if client is None else GeneratedClient(client)
+
+    generated.register(mcp, generated_client, check_grant=check_grant, shape=shape, guard=guard)
 
     return mcp
